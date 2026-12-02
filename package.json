@@ -1,0 +1,6 @@
+{
+  "name": "carteira-b3",
+  "private": true,
+  "type": "module",
+  "description": "Painel pessoal da carteira com dados da B3, cotações da brapi.dev e simulações"
+}
