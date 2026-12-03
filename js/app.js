@@ -5,7 +5,10 @@ import { lerArquivoB3 } from './importB3.js';
 import { risco, ondeAportar } from './onde.js';
 import { projetar, mesesAteMeta, monteCarlo } from './proj.js';
 import { METODOS, REGRAS, prepararHistorico, simularTodos, escolhasHoje, dividir } from './metodos.js';
-import { montarSeries, evolucao, indiceBench, cdiMensal } from './historico.js';
+import { montarSeries, evolucao, compararBench } from './historico.js';
+import { aplicarTema, cores, ativarOrdenacao, toast, td, tdSinal, icone } from './ui.js';
+import { concentracao, diagnostico, quedas } from './analise.js';
+import { gerarRelatorio, SECOES } from './relatorio.js';
 
 let ST = carregar();
 let C = null;          // resultado do motor
@@ -15,14 +18,23 @@ let aba = location.hash.slice(1) || 'painel';
 const $ = (s) => document.querySelector(s);
 const main = $('#conteudo');
 const charts = {};
-const COR = { azul: '#1b2a4a', azul2: '#2f4b7c', azul3: '#7f95bd', dourado: '#c9a227', cinza: '#aab3c5', verde: '#1f8a4c', vermelho: '#c0392b' };
-const PALETA = ['#1b2a4a', '#c9a227', '#2f4b7c', '#7f95bd', '#8c6d1f', '#4f6d9e', '#b9c5dc', '#e0c766', '#5d6b85', '#a3814a', '#3d5a80', '#d8b84a'];
+let COR = {}, PALETA = [];
+function atualizarCores() {
+  const k = cores();
+  COR = { azul: k.serie[0], azul2: k.serie[2], azul3: k.serie[3], dourado: k.serie[1], cinza: k.serie[7], verde: k.pos, vermelho: k.neg, verde2: k.serie[4] };
+  PALETA = [...k.serie, '#5d6b85', '#a3814a', '#3d5a80', '#d8b84a'];
+}
+const ABAS = [
+  ['painel', 'Painel', 'Visão geral da carteira'], ['rentab', 'Rentabilidade', 'Carteira contra CDI, Ibovespa, IFIX e inflação'], ['proventos', 'Proventos', 'Dividendos, JCP e rendimentos recebidos'],
+  ['diag', 'Diagnóstico', 'Pontos de atenção encontrados automaticamente'], ['onde', 'Onde aportar', 'Regra de aporte do capítulo 16'], ['proj', 'Projeções', 'Cenários e independência financeira'],
+  ['mc', 'Monte Carlo', 'Faixas prováveis para o futuro'], ['metodos', 'Métodos', 'Os 14 métodos de seleção com as suas ações'], ['dados', 'Dados', 'Extratos, cotações, fundamentos e backup'],
+];
 
 function grafico(id, cfg) {
   if (charts[id]) charts[id].destroy();
   const el = document.getElementById(id);
   if (!el || !window.Chart) return;
-  cfg.options = { responsive: true, maintainAspectRatio: false, ...cfg.options };
+  cfg.options = { responsive: true, maintainAspectRatio: false, animation: { duration: 350 }, ...cfg.options };
   cfg.options.plugins = { legend: { position: 'bottom', labels: { boxWidth: 12, font: { family: 'Inter' } } }, ...(cfg.options.plugins || {}) };
   charts[id] = new Chart(el, cfg);
 }
@@ -70,12 +82,25 @@ async function carregarCDI() {
   catch { IPCA = null; }
 }
 
-function mudarAba(a) {
-  aba = a; location.hash = a;
-  document.querySelectorAll('#abas button').forEach((b) => b.classList.toggle('ativa', b.dataset.aba === a));
-  render();
+function montarNav() {
+  const nd = (C && ST) ? diagnostico(ctx()).filter((d) => d.nivel === 'alerta').length : 0;
+  $('#abas').innerHTML = ABAS.map(([id, t]) => `<a href="#${id}" data-aba="${id}" class="${id === aba ? 'ativa' : ''}">${icone(id === 'diag' ? 'diag' : id)}<span class="txt">${t}</span>${id === 'diag' && nd ? `<span class="cont">${nd}</span>` : ''}</a>`).join('');
+  $('#abas').querySelectorAll('a').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); mudarAba(a.dataset.aba); }));
 }
-document.querySelectorAll('#abas button').forEach((b) => b.addEventListener('click', () => mudarAba(b.dataset.aba)));
+function mudarAba(a) {
+  aba = a; history.replaceState(null, '', '#' + a);
+  document.querySelectorAll('#abas a').forEach((b) => b.classList.toggle('ativa', b.dataset.aba === a));
+  render(); window.scrollTo(0, 0);
+}
+function barraTopo() {
+  const [, t, sub] = ABAS.find((x) => x[0] === aba) || ABAS[0];
+  $('#titulo').textContent = t; $('#subtitulo').textContent = sub;
+  const vd = C?.ativos?.length ? soma(C.ativos.map((a) => a.variacao != null ? a.valor - a.valor / (1 + a.variacao) : 0)) : 0;
+  $('#barraDir').innerHTML = C?.ativos?.length ? `<span class="pilula">Patrimônio <b>${brl(C.V0)}</b>${vd ? `<span class="${vd > 0 ? 'pos' : 'neg'}">${pct(vd / (C.V0 - vd), 2, true)}</span>` : ''}</span>
+    <span class="pilula">TIR <b>${pct(C.TIR, 2)}</b></span><button class="btn sec" id="bAtu" title="Buscar cotações agora">${icone('atualizar', 15)} Atualizar</button>` : '';
+  const b = $('#bAtu'); if (b) b.onclick = async () => { b.disabled = true; b.innerHTML = 'Buscando…'; const r = await atualizarCotacoes(); toast(r.html, r.ok ? 'ok' : 'aviso'); montarNav(); render(); };
+}
+const ctx = () => ({ ST, C, RISCO, EVO, SER, CDI, IPCA, HP, MENSAL, HIST, bench: CDI && C?.fluxos ? benchmarkFluxos(C.fluxos, C.ref, CDI.taxas) : null });
 
 function vazio() {
   return `<div class="card"><h1>Comece pelos seus dados</h1>
@@ -86,32 +111,55 @@ function vazio() {
 function render() {
   Object.values(charts).forEach((c) => c.destroy());
   for (const k in charts) delete charts[k];
-  if (aba !== 'dados' && !C?.ativos.length) { main.innerHTML = vazio(); return; }
-  ({ painel, rentab, proventos, onde, proj, mc, metodos, dados }[aba] || painel)();
+  if (aba !== 'dados' && !C?.ativos.length) { barraTopo(); main.innerHTML = vazio(); return; }
+  barraTopo();
+  ({ painel, rentab, proventos, diag, onde, proj, mc, metodos, dados }[aba] || painel)();
+  const h1 = main.querySelector(':scope > h1'); if (h1) h1.remove();
+  ativarOrdenacao(main);
 }
 
 // ---------------------------------------------------------------- PAINEL
 function painel() {
   const r = C.recon;
-  const bench = CDI ? benchmarkFluxos(C.fluxos, C.ref, CDI.taxas) : null;
-  const variacaoDia = soma(C.ativos.map((a) => a.variacao != null ? a.valor - a.valor / (1 + a.variacao) : 0));
-  const setores = {};
-  for (const a of C.ativos) setores[a.setor] = (setores[a.setor] || 0) + a.valor;
-  const fin = soma(C.ativos.filter((a) => ehFinanceiro(a.setor)).map((a) => a.valor)) / C.V0;
+  const bench = ctx().bench;
+  const vd = soma(C.ativos.map((a) => a.variacao != null ? a.valor - a.valor / (1 + a.variacao) : 0));
+  const K = concentracao(C);
+  const D = diagnostico(ctx()).filter((d) => d.nivel !== 'ok').slice(0, 4);
+  const filtro = ST.config.filtro_pos || 'Todos';
+  const lista = C.ativos.filter((a) => filtro === 'Todos' || (filtro === 'Ações' ? a.cls === 'Ação' : filtro === 'FIIs' ? a.cls === 'FII' : a.cls === 'ETF')).sort((a, b) => b.valor - a.valor);
+  const maxPeso = Math.max(...C.ativos.map((a) => a.peso));
+  const q = EVO ? quedas(EVO.idx) : null;
+  const rend12 = EVO ? EVO.meses.map((_, i) => soma(EVO.I.slice(Math.max(0, i - 11), i + 1)) / 12) : [];
+  const dividir = ST.config.aloc || 'setor';
   main.innerHTML = `
-  <h1>Painel</h1>
   ${C.avisos.length ? `<div class="aviso">${C.avisos.map(esc).join('<br>')}</div>` : ''}
   <div class="grid g4">
-    ${kpi('Patrimônio', brl(C.V0), variacaoDia ? `hoje ${brl(variacaoDia)} (${pct(variacaoDia / (C.V0 - variacaoDia), 2, true)})` : `${C.ativos.length} ativos`, variacaoDia)}
-    ${kpi('Ganho total', brl(r.ganho), `capital próprio aplicado ${brl(r.capital)}`, r.ganho)}
-    ${kpi('Retorno anual (TIR)', pct(C.TIR, 2), bench ? `CDI no mesmo fluxo: ${pct(bench.tir, 2)}` : 'desde ' + dataBR(C.inicio))}
-    ${kpi('Renda (12 meses)', brl(C.l12tot / 12) + '/mês', `yield ${pct(C.dy, 1)} · total ${brl(C.l12tot)}`)}
+    ${kpi('Patrimônio', brl(C.V0), vd ? `<span class="delta ${vd > 0 ? 'pos' : 'neg'}">${vd > 0 ? '▲' : '▼'} ${pct(Math.abs(vd) / (C.V0 - vd), 2)}</span> ${brl(vd)} hoje` : `${C.ativos.length} ativos`, 0, 'spV')}
+    ${kpi('Ganho total', brl(r.ganho), `<span class="delta ${r.ganho >= 0 ? 'pos' : 'neg'}">${pct(r.ganho / r.capital, 1, true)}</span> sobre ${brl(r.capital)} aplicados`, 0, 'spG')}
+    ${kpi('Retorno anual (TIR)', pct(C.TIR, 2), bench ? `<span class="delta ${C.TIR >= bench.tir ? 'pos' : 'neg'}">${pct(C.TIR - bench.tir, 2, true)}</span> vs CDI (${pct(bench.tir, 2)})` : 'desde ' + dataBR(C.inicio), 0, 'spT')}
+    ${kpi('Renda mensal (12m)', brl(C.l12tot / 12), `yield ${pct(C.dy, 1)} · ${brl(C.l12tot)} no ano`, 0, 'spR')}
   </div>
+  <div class="grid g21">
+    ${EVO ? `<div class="card"><div class="card-cab"><h2>Evolução do patrimônio</h2><span class="nota" style="margin:0">${q && q.atual < -0.01 ? `${pct(q.atual, 1)} abaixo do pico` : 'no pico histórico'}</span></div><div class="graf alto"><canvas id="gEvo"></canvas></div>
+      <div class="nota">Patrimônio no fim de cada mês contra o dinheiro líquido colocado (compras − vendas). A linha pontilhada desconta os ${brl(EVO.proventos.at(-1))} de proventos já recebidos.</div></div>` : '<div></div>'}
+    <div class="card"><div class="card-cab"><h2>Pontos de atenção</h2><a href="#diag" data-ir="diag" class="nota" style="margin:0">ver todos ›</a></div>
+      <div class="diag">${D.length ? D.map((d) => `<div class="diag-item ${d.nivel}"><div><div class="area">${d.area}</div><b>${esc(d.titulo)}</b></div></div>`).join('') : '<div class="diag-item ok"><div><b>Nada importante agora.</b></div></div>'}</div>
+      <div class="card-cab" style="margin-top:16px"><h2>Alocação</h2><div class="seg">${['setor', 'classe', 'grupo'].map((x) => `<button data-aloc="${x}" class="${dividir === x ? 'on' : ''}">${x}</button>`).join('')}</div></div>
+      <div class="graf baixo"><canvas id="gAloc"></canvas></div>
+      <div class="nota">5 maiores: ${pct(K.top5, 0)} · financeiro: ${pct(K.fin, 0)} · nº efetivo de ativos: ${num(K.efetivo, 1)}</div></div>
+  </div>
+  ${frescor()}
+  <div class="card"><div class="card-cab"><h2>Posições <span class="dica">clique no cabeçalho para ordenar</span></h2><div class="seg">${['Todos', 'Ações', 'FIIs', 'ETF'].map((x) => `<button data-f="${x}" class="${filtro === x ? 'on' : ''}">${x}</button>`).join('')}</div></div>
+  <div class="tabela livre"><table class="ord"><thead><tr><th>Ativo</th><th class="esq">Setor</th><th>Qtd.</th><th>Preço médio</th><th>Cotação</th><th>Dia</th><th>Valor</th><th>Peso</th><th>Valorização</th><th>Proventos</th><th>Resultado</th><th>Yield 12m</th></tr></thead><tbody>
+    ${lista.map((a) => `<tr><td class="tk">${a.t}<small>${esc(a.nome)}</small></td><td class="esq">${esc(a.setor)}</td>${td(a.qtd, num(a.qtd, a.qtd % 1 ? 2 : 0))}${td(a.pm, brl(a.pm, 2))}
+      <td data-v="${a.px}" title="${a.pxData ? 'cotação de ' + dataBR(a.pxData) : ''}">${brl(a.px, 2)}</td>${tdSinal(a.variacao, a.variacao != null ? pct(a.variacao, 2, true) : '—')}
+      ${td(a.valor, brl(a.valor))}<td data-v="${a.peso}">${pct(a.peso)}<span class="barra-peso" style="width:${Math.round(40 * a.peso / maxPeso)}px"></span></td>
+      ${tdSinal(a.valoriz, `${brl(a.valoriz)} <span class="fraco">${a.valorizPct != null ? pct(a.valorizPct, 0, true) : ''}</span>`)}${td(a.provHist, brl(a.provHist))}${tdSinal(a.resultado, brl(a.resultado))}${td(a.dyL12, pct(a.dyL12))}</tr>`).join('')}
+  </tbody><tfoot><tr><td>Total (${lista.length})</td><td></td><td></td><td></td><td></td><td></td><td>${brl(soma(lista.map((a) => a.valor)))}</td><td>${pct(soma(lista.map((a) => a.peso)))}</td><td>${brl(soma(lista.map((a) => a.valoriz)))}</td><td>${brl(soma(lista.map((a) => a.provHist)))}</td><td>${brl(soma(lista.map((a) => a.resultado)))}</td><td></td></tr></tfoot></table></div>
+  <div class="nota">Resultado = valorização + proventos + lucro de vendas parciais. Cotações: ${esc(fontePrecos())}.</div></div>
   <div class="grid g2">
-    <div class="card"><h2>Por setor</h2><div class="graf"><canvas id="gSetor"></canvas></div>
-      <div class="nota">Setor financeiro: ${pct(fin, 0)} do patrimônio.</div></div>
     <div class="card"><h2>Reconciliação</h2>
-      <table>
+      <table><tbody>
         <tr><td>Compras</td><td>${brl(r.compras, 2)}</td></tr>
         ${r.subs ? `<tr><td>Subscrições (ajuste)</td><td>${brl(r.subs, 2)}</td></tr>` : ''}
         <tr><td>(−) Vendas</td><td>${brl(-r.vendas, 2)}</td></tr>
@@ -123,37 +171,44 @@ function painel() {
         <tr><td>Proventos</td><td>${brl(r.prov, 2)}</td></tr>
         ${r.custoBonif ? `<tr><td>Custo atribuído de bonificações</td><td>${brl(r.custoBonif, 2)}</td></tr>` : ''}
         <tr class="total"><td>Ganho = patrimônio − capital</td><td>${brl(r.ganho, 2)}</td></tr>
-      </table>
-      ${bench ? `<div class="nota">Se cada aporte tivesse ido para o CDI nas mesmas datas, hoje seriam ${brl(bench.final)} (${pct(bench.tir, 2)} a.a.). Fonte: ${esc(CDI.fonte)}.</div>` : ''}
-    </div>
-  </div>
-  ${EVO ? `<div class="card"><h2>Evolução do patrimônio</h2><div class="graf alto"><canvas id="gEvo"></canvas></div>
-    <div class="nota">Patrimônio no fim de cada mês (o último ponto é hoje) contra o dinheiro líquido que você colocou (compras − vendas, acumulado). A distância entre as linhas é o ganho de preço; os proventos recebidos (${brl(EVO.proventos.at(-1))}) já saíram da carteira e estão na linha pontilhada. Detalhes na aba Rentabilidade.</div></div>` : ''}
-  ${frescor()}
-  <div class="card"><h2>Posições</h2><div class="tabela" style="max-height:none"><table>
-    <tr><th>Ativo</th><th class="esq">Setor</th><th>Qtd.</th><th>Preço médio</th><th>Cotação</th><th>Dia</th><th>Valor</th><th>Peso</th><th>Valorização</th><th>Proventos</th><th>Resultado</th><th>Yield 12m</th></tr>
-    ${C.ativos.slice().sort((a, b) => b.valor - a.valor).map((a) => `<tr>
-      <td><b>${a.t}</b></td><td class="esq">${esc(a.setor)}</td><td>${num(a.qtd, a.qtd % 1 ? 2 : 0)}</td><td>${brl(a.pm, 2)}</td>
-      <td title="${a.pxData ? 'cotação de ' + dataBR(a.pxData) : ''}">${brl(a.px, 2)}</td>
-      <td class="${a.variacao > 0 ? 'pos' : a.variacao < 0 ? 'neg' : ''}">${a.variacao != null ? pct(a.variacao, 2, true) : '—'}</td>
-      <td>${brl(a.valor)}</td><td>${pct(a.peso)}</td>
-      <td class="${a.valoriz >= 0 ? 'pos' : 'neg'}">${brl(a.valoriz)} <span class="nota">${a.valorizPct != null ? pct(a.valorizPct, 0, true) : ''}</span></td>
-      <td>${brl(a.provHist)}</td><td class="${a.resultado >= 0 ? 'pos' : 'neg'}">${brl(a.resultado)}</td><td>${pct(a.dyL12)}</td></tr>`).join('')}
-    <tr class="total"><td>Total</td><td></td><td></td><td></td><td></td><td></td><td>${brl(C.V0)}</td><td>100%</td><td>${brl(r.naoReal)}</td><td>${brl(soma(C.ativos.map((a) => a.provHist)))}</td><td></td><td>${pct(C.dy)}</td></tr>
-  </table></div>
-  <div class="nota">Resultado = valorização + proventos + lucro de vendas parciais. Cotações: ${esc(fontePrecos())}.</div></div>
-  ${C.encerradas.length ? `<div class="card"><h2>Posições encerradas</h2><div class="tabela"><table><tr><th>Ativo</th><th>Saída</th><th>Resultado da venda</th><th>Proventos recebidos</th></tr>
-    ${C.encerradas.map((e) => `<tr><td>${e.t}</td><td>${dataBR(e.saida)}</td><td class="${e.realizado >= 0 ? 'pos' : 'neg'}">${brl(e.realizado, 2)}</td><td>${brl(e.proventos, 2)}</td></tr>`).join('')}</table></div></div>` : ''}`;
-  if (EVO) grafico('gEvo', { type: 'line', data: { labels: EVO.meses.map(mesBR), datasets: [
-    { label: 'Patrimônio', data: EVO.V, borderColor: COR.azul, backgroundColor: 'rgba(27,42,74,.08)', fill: true, pointRadius: 0, tension: .2 },
-    { label: 'Dinheiro colocado (compras − vendas)', data: EVO.aplicado, borderColor: COR.dourado, pointRadius: 0, stepped: true },
-    { label: 'Dinheiro colocado − proventos recebidos', data: EVO.aplicado.map((a, i) => a - EVO.proventos[i]), borderColor: COR.cinza, borderDash: [4, 4], pointRadius: 0, stepped: true }] },
-    options: { interaction: { mode: 'index', intersect: false }, scales: { y: eixoR$ }, plugins: tip$ } });
-  const ss = Object.entries(setores).sort((a, b) => b[1] - a[1]);
-  grafico('gSetor', { type: 'doughnut', data: { labels: ss.map((s) => s[0]), datasets: [{ data: ss.map((s) => s[1]), backgroundColor: PALETA }] },
-    options: { plugins: { legend: { position: 'right' }, tooltip: { callbacks: { label: (c) => `${c.label}: ${brl(c.parsed)} (${pct(c.parsed / C.V0)})` } } } } });
+      </tbody></table>
+      ${bench ? `<div class="nota">Se cada aporte tivesse ido para o CDI nas mesmas datas, hoje seriam ${brl(bench.final)} (${pct(bench.tir, 2)} a.a.). Fonte: ${esc(CDI.fonte)}.</div>` : ''}</div>
+    ${C.encerradas.length ? `<div class="card"><h2>Posições encerradas</h2><div class="tabela"><table class="ord"><thead><tr><th>Ativo</th><th>Saída</th><th>Resultado da venda</th><th>Proventos recebidos</th></tr></thead><tbody>
+      ${C.encerradas.map((e) => `<tr><td class="tk">${e.t}</td><td data-v="${(e.saida || '').replace(/-/g, '')}">${dataBR(e.saida)}</td>${tdSinal(e.realizado, brl(e.realizado, 2))}${td(e.proventos, brl(e.proventos, 2))}</tr>`).join('')}</tbody></table></div></div>` : ''}
+  </div>`;
+  main.querySelectorAll('[data-f]').forEach((b) => b.onclick = () => { ST.config.filtro_pos = b.dataset.f; salvar(ST); painel(); ativarOrdenacao(main); });
+  main.querySelectorAll('[data-aloc]').forEach((b) => b.onclick = () => { ST.config.aloc = b.dataset.aloc; salvar(ST); painel(); ativarOrdenacao(main); });
+  main.querySelectorAll('[data-ir]').forEach((b) => b.onclick = (e) => { e.preventDefault(); mudarAba(b.dataset.ir); });
+  if (EVO) {
+    grafico('gEvo', { type: 'line', data: { labels: EVO.meses.map(mesBR), datasets: [
+      { label: 'Patrimônio', data: EVO.V, borderColor: COR.azul, backgroundColor: COR.azul + '18', fill: true, pointRadius: 0, tension: .2, borderWidth: 2.2 },
+      { label: 'Dinheiro colocado', data: EVO.aplicado, borderColor: COR.dourado, pointRadius: 0, stepped: true, borderWidth: 1.8 },
+      { label: 'Colocado − proventos', data: EVO.aplicado.map((a, i) => a - EVO.proventos[i]), borderColor: COR.cinza, borderDash: [4, 4], pointRadius: 0, stepped: true, borderWidth: 1.5 }] },
+      options: { interaction: { mode: 'index', intersect: false }, scales: { y: eixoR$, x: { grid: { display: false }, ticks: { maxTicksLimit: 10 } } }, plugins: tip$ } });
+    spark('spV', EVO.V, COR.azul); spark('spG', EVO.V.map((v, i) => v - EVO.aplicado[i] + EVO.proventos[i]), COR.verde);
+    spark('spT', EVO.idx, COR.azul3); spark('spR', rend12, COR.dourado);
+  }
+  const grupos = dividir === 'classe' ? K.classes : dividir === 'grupo' ? K.grupos : K.setores;
+  const top = grupos.slice(0, 9); const resto = soma(grupos.slice(9).map((x) => x[1]));
+  if (resto > 0) top.push(['Outros', resto]);
+  grafico('gAloc', { type: 'doughnut', data: { labels: top.map((x) => x[0]), datasets: [{ data: top.map((x) => x[1] * 100), backgroundColor: PALETA, borderColor: cores().fundo, borderWidth: 2 }] },
+    options: { cutout: '62%', plugins: { legend: { position: 'right', labels: { boxWidth: 10, font: { size: 11 } } }, tooltip: { callbacks: { label: (c) => `${c.label}: ${num(c.parsed, 1)}%` } } } } });
 }
-const kpi = (rot, val, det, sinal) => `<div class="card kpi"><div class="rot">${rot}</div><div class="val">${val}</div><div class="det ${sinal > 0 ? 'pos' : sinal < 0 ? 'neg' : ''}">${det || ''}</div></div>`;
+function spark(id, dados, cor) {
+  const el = document.getElementById(id); if (!el || !window.Chart || !dados?.length) return;
+  grafico(id, { type: 'line', data: { labels: dados.map((_, i) => i), datasets: [{ data: dados, borderColor: cor, borderWidth: 1.6, pointRadius: 0, fill: false, tension: .3 }] },
+    options: { responsive: false, animation: false, plugins: { legend: { display: false }, tooltip: { enabled: false } }, scales: { x: { display: false }, y: { display: false } }, events: [] } });
+}
+// ---------------------------------------------------------------- DIAGNÓSTICO
+function diag() {
+  const D = diagnostico(ctx());
+  const areas = [...new Set(D.map((d) => d.area))];
+  const n = (nv) => D.filter((d) => d.nivel === nv).length;
+  main.innerHTML = `<p class="lead">Regras automáticas sobre a carteira de hoje. Não substituem a sua análise, mas apontam onde olhar primeiro. Para o estudo completo, gere o relatório em PDF (botão na barra lateral).</p>
+  <div class="grid g4">${kpi('Alertas', String(n('alerta')), 'merecem ação', 0)}${kpi('Atenção', String(n('atencao')), 'acompanhar', 0)}${kpi('Informativos', String(n('ok')), 'tudo certo ou só contexto', 0)}${kpi('Áreas', String(areas.length), areas.join(', '), 0)}</div>
+  ${areas.map((ar) => `<div class="card"><h2>${ar}</h2><div class="diag">${D.filter((d) => d.area === ar).map((d) => `<div class="diag-item ${d.nivel}"><div><b>${esc(d.titulo)}</b><span>${esc(d.texto)}</span></div></div>`).join('')}</div></div>`).join('')}`;
+}
+const kpi = (rot, val, det, sinal, sp) => `<div class="card kpi"><div class="rot">${rot}</div><div class="val">${val}</div><div class="det ${sinal > 0 ? 'pos' : sinal < 0 ? 'neg' : ''}">${det || ''}</div>${sp ? `<canvas class="spark" id="${sp}" width="96" height="34"></canvas>` : ''}</div>`;
 function fontePrecos() {
   const f = {}; for (const p of Object.values(ST.precos || {})) { const k = `${p.fonte || '?'} (${dataBR(p.data)})`; f[k] = (f[k] || 0) + 1; }
   return Object.keys(f).join('; ') || 'nenhuma';
@@ -164,7 +219,7 @@ function frescor() {
   const pesos = C.ativos.filter((a) => SER.ate[a.t]);
   const atras = pesos.filter((a) => (SER.ate[a.t] || '') < SER.ultimoCompleto);
   const pAtras = soma(atras.map((a) => a.peso));
-  const semSerie = C.ativos.filter((a) => !SER.series[a.t] || !Object.keys(SER.series[a.t]).length).map((a) => a.t);
+  const semSerie = C.ativos.filter((a) => a.peso > 0.02 && (!SER.series[a.t] || !Object.keys(SER.series[a.t]).length)).map((a) => a.t);
   const ate = pesos.length ? pesos.map((a) => SER.ate[a.t]).sort()[0] : null;
   if (pAtras < 0.05 && !semSerie.length) return `<div class="nota" style="margin:-4px 0 12px">Séries mensais completas até ${mesBR(SER.ultimoCompleto)}.</div>`;
   return `<div class="aviso">Séries mensais: ${atras.length ? `${atras.map((a) => `${a.t} (até ${mesBR(SER.ate[a.t])})`).join(', ')} estão atrasadas (${pct(pAtras, 0)} da carteira). ` : ''}${semSerie.length ? `Sem série: ${semSerie.join(', ')} (usam os preços das negociações). ` : ''}
@@ -174,34 +229,8 @@ function frescor() {
 // ---------------------------------------------------------------- RENTABILIDADE
 function rentab() {
   if (!EVO) { main.innerHTML = '<div class="aviso">Sem dados para calcular a rentabilidade.</div>'; return; }
-  const M = EVO.meses, n = M.length;
-  const ini = C.inicio, diasIni = Number(ini.slice(8, 10));
-  const fracIni = (k) => { const [y, m] = k.split('-').map(Number); const nd = new Date(Date.UTC(y, m, 0)).getUTCDate(); return (nd - diasIni + 1) / nd; };
-  const ajusta = (serie) => { if (!serie) return null; const o = { ...serie }; if (o[M[0]] != null) o[M[0]] = Math.pow(1 + o[M[0]], fracIni(M[0])) - 1; return o; };
-  // mês corrente (parcial) de Ibovespa e IFIX pelas cotações guardadas
-  const parcial = (tk) => {
-    const h = HP[tk]; if (!h) return {};
-    const ds = Object.keys(h).sort(); const ant = ds.filter((d) => d.slice(0, 7) < M[n - 1]).pop(); const ult = ds.filter((d) => d.slice(0, 7) === M[n - 1]).pop();
-    return ant && ult ? { [M[n - 1]]: h[ult] / h[ant] - 1 } : {};
-  };
-  const cdiM = CDI?.taxas ? cdiMensal(CDI.taxas.filter(([d]) => d >= ini)) : MENSAL.series.CDI;
-  const B = {
-    'Sua carteira': EVO.idx,
-    CDI: indiceBench(M, CDI?.taxas ? cdiM : ajusta(cdiM)),
-    Ibovespa: indiceBench(M, ajusta(SER.series.IBOV), { ...parcial('^BVSP'), ...(HP['^BVSP'] ? {} : parcial('BOVA11')) }),
-    IFIX: indiceBench(M, ajusta(SER.series.IFIX), parcial('XFIX11')),
-    IPCA: IPCA ? indiceBench(M, ajusta(IPCA.mensal)) : null,
-  };
-  const ultimo = (a) => { if (!a) return null; for (let i = a.length - 1; i >= 0; i--) if (a[i] != null) return [a[i], i]; return null; };
-  const anos = [...new Set(M.map((k) => k.slice(0, 4)))];
-  const retAno = (idx, y) => {
-    if (!idx) return null;
-    const is = M.map((k, i) => [k, i]).filter(([k]) => k.slice(0, 4) === y).map(([, i]) => i);
-    const fi = is.filter((i) => idx[i] != null).pop(); const f = fi != null ? idx[fi] : null, a0 = is[0] > 0 ? idx[is[0] - 1] : 1;
-    return f != null && a0 != null ? f / a0 - 1 : null;
-  };
-  const nMeses = n - 1 + fracIni(M[0]) + (EVO.diasUltimo / 30.4) - 1;
-  const anual = (v) => v != null ? Math.pow(v, 12 / nMeses) - 1 : null;
+  const M = EVO.meses, n = M.length, ini = C.inicio;
+  const { B, anos, retAno, ultimo, anual } = compararBench({ EVO, C, SER, CDI, IPCA, HP, MENSAL });
   const tw = EVO.idx[n - 1];
   const cores = { 'Sua carteira': COR.azul, CDI: COR.dourado, Ibovespa: COR.vermelho, IFIX: COR.azul3, IPCA: COR.cinza };
   main.innerHTML = `<h1>Rentabilidade</h1>
@@ -272,15 +301,15 @@ function onde() {
     ${Object.entries(O.alloc).map(([t, q]) => kpi(t, `${q} ações`, brl(q * O.rows.find((r) => r.t === t).px, 2))).join('') || kpi('Nenhuma ação elegível', '—', 'o dinheiro pode esperar no CDI')}
     ${kpi('Sobra', brl(O.left, 2), `renda anual adicionada ≈ ${brl(O.renda)}`)}
   </div>
-  <div class="card"><div class="tabela"><table>
-    <tr><th>Ação</th><th>Cotação</th><th>Margem Dados</th><th>Margem Bazin</th><th>Graham</th><th>Margem Graham</th><th>P/L</th><th>P/L médio</th><th>Desconto P/L</th><th>Sinais +</th><th>Média</th><th>β</th><th>Elegível</th><th>Fatia</th><th>Qtd.</th></tr>
-    ${O.rows.map((r) => `<tr><td><b>${r.t}</b></td><td>${brl(r.px, 2)}</td>${[r.md, r.mz].map(cp).join('')}<td>${brl(r.graham, 2)}</td>${cp(r.mg)}
-      <td>${num(r.pl, 1)}</td><td>${num(r.plm, 1)}</td>${cp(r.dpl)}<td>${r.pos}/4</td>${cp(r.val)}<td>${num(r.beta, 2)}</td>
-      <td><span class="tag ${r.elig ? 'sim' : 'nao'}">${r.elig ? 'sim' : 'não'}</span></td><td>${r.peso ? pct(r.peso, 0) : '—'}</td><td>${O.alloc[r.t] || '—'}</td></tr>`).join('')}
-  </table></div><div class="nota">β calculado com os retornos mensais de abr/2021 a ${SER ? mesBR(SER.ultimoCompleto) : '—'} e os pesos de hoje (${RISCO ? pct(RISCO.cobertura, 1) + ' do patrimônio com série' : 'sem série'}). Ativos sem série usam β = 1. Os tetos, LPA, VPA e P/L médio vêm da aba Fundamentos.</div></div>`;
+  <div class="card"><h2>Sinais por ação <span class="dica">clique no cabeçalho para ordenar</span></h2><div class="tabela"><table class="ord"><thead>
+    <tr><th>Ação</th><th>Cotação</th><th>Margem Dados</th><th>Margem Bazin</th><th>Graham</th><th>Margem Graham</th><th>P/L</th><th>P/L médio</th><th>Desconto P/L</th><th>Sinais +</th><th>Média</th><th>β</th><th>Elegível</th><th>Fatia</th><th>Qtd.</th></tr></thead><tbody>
+    ${O.rows.map((r) => `<tr><td class="tk">${r.t}</td>${td(r.px, brl(r.px, 2))}${[r.md, r.mz].map(cp).join('')}${td(r.graham, brl(r.graham, 2))}${cp(r.mg)}
+      ${td(r.pl, num(r.pl, 1))}${td(r.plm, num(r.plm, 1))}${cp(r.dpl)}${td(r.pos, r.pos + '/4')}${cp(r.val)}${td(r.beta, num(r.beta, 2))}
+      <td data-v="${r.elig ? 1 : 0}"><span class="tag ${r.elig ? 'sim' : 'nao'}">${r.elig ? 'sim' : 'não'}</span></td>${td(r.peso, r.peso ? pct(r.peso, 0) : '—')}${td(O.alloc[r.t] || 0, O.alloc[r.t] || '—')}</tr>`).join('')}
+  </tbody></table></div><div class="nota">β calculado com os retornos mensais de abr/2021 a ${SER ? mesBR(SER.ultimoCompleto) : '—'} e os pesos de hoje (${RISCO ? pct(RISCO.cobertura, 1) + ' do patrimônio com série' : 'sem série'}). Ativos sem série usam β = 1. Os tetos, LPA, VPA e P/L médio vêm da aba Fundamentos.</div></div>`;
   $('#bOnde').onclick = () => { ST.config.aporte_onde = +$('#vOnde').value || 0; salvar(ST); onde(); };
 }
-const cp = (v) => `<td class="${v > 0 ? 'pos' : v < 0 ? 'neg' : ''}">${v == null ? '—' : pct(v, 0, true)}</td>`;
+const cp = (v) => `<td data-v="${v ?? ''}" class="${v > 0 ? 'pos' : v < 0 ? 'neg' : ''}">${v == null ? '—' : pct(v, 0, true)}</td>`;
 
 // ---------------------------------------------------------------- PROJEÇÕES
 function proj() {
@@ -421,9 +450,9 @@ function metodos() {
   ${semHist.length ? `<div class="aviso">Sem histórico de fundamentos para ${semHist.join(', ')}; essas ações ficam fora dos métodos.</div>` : ''}
   <div class="grid g2">
   <div class="card"><h2>Quanto cada método teria rendido (2017–2026)</h2><div class="graf alto"><canvas id="gMet"></canvas></div></div>
-  <div class="card"><h2>Resultado</h2><div class="tabela"><table><tr><th>Método</th><th>Patrimônio</th><th>TIR</th><th>vs CDI</th></tr>
-    ${ordem.map((m) => `<tr class="${['CDI', 'Ibovespa', 'Igual em todas'].includes(m) ? 'cinza' : ''}"><td title="${esc(REGRAS[m] || '')}">${m}</td><td>${brl(res[m].V)}</td><td>${pct(res[m].tir, 1)}</td><td class="${res[m].V > res.CDI.V ? 'pos' : 'neg'}">${brl(res[m].V - res.CDI.V)}</td></tr>`).join('')}
-  </table></div><div class="nota">Aportado: ${brl(res.CDI.aportado)}. Passe o mouse no nome para ver a regra.</div></div></div>
+  <div class="card"><h2>Resultado</h2><div class="tabela"><table class="ord"><thead><tr><th>Método</th><th>Patrimônio</th><th>TIR</th><th>vs CDI</th></tr></thead><tbody>
+    ${ordem.map((m) => `<tr class="${['CDI', 'Ibovespa', 'Igual em todas'].includes(m) ? 'cinza' : ''}"><td title="${esc(REGRAS[m] || '')}">${m}</td>${td(res[m].V, brl(res[m].V))}${td(res[m].tir, pct(res[m].tir, 1))}${tdSinal(res[m].V - res.CDI.V, brl(res[m].V - res.CDI.V))}</tr>`).join('')}
+  </tbody></table></div><div class="nota">Aportado: ${brl(res.CDI.aportado)}. Passe o mouse no nome para ver a regra.</div></div></div>
   <div class="card"><h2>Se você colocasse ${brl(valor)} hoje: quantidade de ações por método</h2><div class="tabela"><table>
     <tr><th>Ação</th><th>Cotação</th>${ordMet.map((m) => `<th title="${esc(REGRAS[m])}">${m}</th>`).join('')}<th>Consenso</th></tr>
     ${linhas.map((t) => `<tr><td><b>${t}</b></td><td>${brl(px[t], 2)}</td>${ordMet.map((m) => `<td>${alloc[m].al[t] || '—'}</td>`).join('')}<td><b>${consAl[t] || '—'}</b></td></tr>`).join('')}
@@ -504,7 +533,7 @@ function dados() {
     ${ult.map(([x]) => `<tr><td>${dataBR(x.d)}</td><td class="esq">${x.io === 'Debito' ? '↓ ' : ''}${esc(x.mov)}</td><td>${x.tk}</td><td>${num(x.q, x.q % 1 ? 2 : 0)}</td><td>${brl(x.v, 2)}</td><td class="esq">${x.origem === 'manual' ? 'manual' : 'B3'}</td></tr>`).join('')}
   </table></div></div>`;
 
-  const msg = (h, ok = true) => { $('#msg').innerHTML = `<div class="${ok ? 'ok' : 'aviso'}">${h}</div>`; window.scrollTo(0, 0); };
+  const msg = (h, ok = true) => { toast(h, ok ? 'ok' : 'erro', ok ? 6000 : 12000); montarNav(); };
   const drop = $('#drop'), fB3 = $('#fB3');
   drop.onclick = () => fB3.click();
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
@@ -538,7 +567,7 @@ function dados() {
     if (!a.d || !a.tk) return msg('Preencha data e ticker do ajuste.', false);
     ST.ajustes.push(a); salvar(ST); recalcular(); dadosRefresh();
   };
-  $('#bExp').onclick = () => exportar(ST);
+  $('#bExp').onclick = () => { ST.config.ultimo_backup = hojeISO(); salvar(ST); exportar(ST); montarNav(); };
   $('#bImp').onclick = () => $('#fImp').click();
   $('#fImp').onchange = async () => {
     try {
@@ -575,7 +604,7 @@ function dados() {
     salvar(ST); recalcular(); msg('Cotações salvas.'); dadosRefresh();
   };
 }
-function dadosRefresh() { const m = $('#msg')?.innerHTML; dados(); if (m) $('#msg').innerHTML = m; }
+function dadosRefresh() { barraTopo(); dados(); ativarOrdenacao(main); }
 
 const INDICES = ['^BVSP', 'BOVA11', 'XFIX11'];
 async function atualizarCotacoes() {
@@ -615,11 +644,45 @@ async function atualizarCotacoes() {
   return { ok, html };
 }
 
+// ---------------------------------------------------------------- relatório PDF
+function abrirRelatorio() {
+  if (!C?.ativos?.length) { toast('Carregue os dados primeiro (aba Dados).', 'aviso'); return; }
+  const salvas = ST.config.secoes_pdf || SECOES.map((x) => x[0]);
+  const fundo = document.createElement('div'); fundo.className = 'modal-fundo';
+  fundo.innerHTML = `<div class="modal"><h2>Relatório em PDF</h2>
+    <p class="nota" style="margin-top:0">Escolha os capítulos. Na janela de impressão, selecione <b>Salvar como PDF</b> como destino (no celular: Compartilhar › Imprimir › Salvar PDF). Os capítulos usam as premissas que estão nas abas (aporte, retorno, ações excluídas dos métodos).</p>
+    <div class="lista">${SECOES.map(([id, t]) => `<label><input type="checkbox" value="${id}" ${salvas.includes(id) ? 'checked' : ''}> ${t}</label>`).join('')}</div>
+    <div class="controles"><button class="btn acento" id="mGerar">${icone('pdf', 15)} Gerar PDF</button><button class="btn sec" id="mTodos">Marcar todos</button><button class="btn sec" id="mFechar">Cancelar</button></div></div>`;
+  document.body.appendChild(fundo);
+  const fechar = () => fundo.remove();
+  fundo.onclick = (e) => { if (e.target === fundo) fechar(); };
+  fundo.querySelector('#mFechar').onclick = fechar;
+  fundo.querySelector('#mTodos').onclick = () => fundo.querySelectorAll('input').forEach((i) => { i.checked = true; });
+  fundo.querySelector('#mGerar').onclick = async () => {
+    const sel = [...fundo.querySelectorAll('input:checked')].map((i) => i.value);
+    if (!sel.length) return;
+    ST.config.secoes_pdf = sel; salvar(ST);
+    fundo.querySelector('#mGerar').textContent = 'Montando…';
+    try { await gerarRelatorio(ctx(), sel); } catch (e) { console.error(e); toast('Não consegui montar o relatório: ' + esc(e.message), 'erro'); }
+    fechar();
+  };
+}
+function botoesLaterais() {
+  const tema = document.documentElement.dataset.tema;
+  $('#bPDF').innerHTML = `${icone('pdf')}<span class="txt">Relatório PDF</span>`;
+  $('#bTema').innerHTML = `${icone(tema === 'escuro' ? 'sol' : 'lua')}<span class="txt">${tema === 'escuro' ? 'Tema claro' : 'Tema escuro'}</span>`;
+}
+$('#bPDF').onclick = abrirRelatorio;
+$('#bTema').onclick = () => { aplicarTema(document.documentElement.dataset.tema === 'escuro' ? 'claro' : 'escuro'); atualizarCores(); botoesLaterais(); render(); };
+
 // ---------------------------------------------------------------- início
 (async () => {
+  aplicarTema(); atualizarCores(); botoesLaterais(); montarNav();
   main.innerHTML = '<div class="nota">Carregando…</div>';
   try { await carregarDados(); } catch { main.innerHTML = '<div class="aviso">Não consegui carregar os arquivos de dados (pasta data). Abra o site pela Vercel ou por um servidor local.</div>'; return; }
+  aplicarTema(); atualizarCores(); botoesLaterais();
   recalcular();
+  montarNav();
   mudarAba(aba);
   if (C.ativos.length) {
     await carregarCDI(); if (aba === 'painel') render();

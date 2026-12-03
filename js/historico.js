@@ -155,3 +155,35 @@ export function cdiMensal(taxas) {
   for (const [d, r] of taxas || []) { const k = ym(d); out[k] = (1 + (out[k] || 0)) * (1 + r) - 1; }
   return out;
 }
+
+// Índices acumulados da carteira e dos benchmarks nos mesmos meses, retorno por ano e meses efetivos.
+export function compararBench({ EVO, C, SER, CDI, IPCA, HP, MENSAL }) {
+  const M = EVO.meses, n = M.length;
+  const ini = C.inicio, diasIni = Number(ini.slice(8, 10));
+  const fracIni = (k) => { const [y, m] = k.split('-').map(Number); const nd = new Date(Date.UTC(y, m, 0)).getUTCDate(); return (nd - diasIni + 1) / nd; };
+  const ajusta = (serie) => { if (!serie) return null; const o = { ...serie }; if (o[M[0]] != null) o[M[0]] = Math.pow(1 + o[M[0]], fracIni(M[0])) - 1; return o; };
+  const parcial = (tk) => {
+    const h = HP?.[tk]; if (!h) return {};
+    const ds = Object.keys(h).sort(); const ant = ds.filter((d) => d.slice(0, 7) < M[n - 1]).pop(); const ult = ds.filter((d) => d.slice(0, 7) === M[n - 1]).pop();
+    return ant && ult ? { [M[n - 1]]: h[ult] / h[ant] - 1 } : {};
+  };
+  const cdiM = CDI?.taxas ? cdiMensal(CDI.taxas.filter(([d]) => d >= ini)) : ajusta(MENSAL.series.CDI);
+  const B = {
+    'Sua carteira': EVO.idx,
+    CDI: indiceBench(M, cdiM),
+    Ibovespa: indiceBench(M, ajusta(SER.series.IBOV), { ...parcial('^BVSP'), ...(HP?.['^BVSP'] ? {} : parcial('BOVA11')) }),
+    IFIX: indiceBench(M, ajusta(SER.series.IFIX), parcial('XFIX11')),
+    IPCA: IPCA ? indiceBench(M, ajusta(IPCA.mensal)) : null,
+  };
+  const anos = [...new Set(M.map((k) => k.slice(0, 4)))];
+  const retAno = (idx, y) => {
+    if (!idx) return null;
+    const is = M.map((k, i) => [k, i]).filter(([k]) => k.slice(0, 4) === y).map(([, i]) => i);
+    const fi = is.filter((i) => idx[i] != null).pop(); const f = fi != null ? idx[fi] : null, a0 = is[0] > 0 ? idx[is[0] - 1] : 1;
+    return f != null && a0 != null ? f / a0 - 1 : null;
+  };
+  const ultimo = (a) => { if (!a) return null; for (let i = a.length - 1; i >= 0; i--) if (a[i] != null) return [a[i], i]; return null; };
+  const nMeses = n - 1 + fracIni(M[0]) + (EVO.diasUltimo / 30.4) - 1;
+  const anual = (v) => (v != null ? Math.pow(v, 12 / nMeses) - 1 : null);
+  return { B, anos, retAno, ultimo, anual, nMeses };
+}

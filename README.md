@@ -5,6 +5,8 @@ Site pessoal que lê os extratos de movimentação da B3, busca as cotações do
 - **Painel:** patrimônio, ganho, TIR, comparação com o CDI nas mesmas datas, evolução do patrimônio mês a mês, posições e reconciliação.
 - **Rentabilidade:** rentabilidade por cota (como os fundos medem) contra CDI, Ibovespa, IFIX e IPCA: acumulada, por ano e mês a mês.
 - **Proventos:** por ano, por mês, média de 12 meses e quem pagou.
+- **Diagnóstico:** pontos de atenção automáticos (concentração, renda, desempenho, risco, preço e dados).
+- **Relatório em PDF:** botão na barra lateral; escolha os capítulos e salve como PDF pela janela de impressão (capa, sumário clicável, números de página, gráficos, tabelas e conclusões).
 - **Onde aportar:** regra do capítulo 16 (Dados, Bazin, Graham, P/L médio e β).
 - **Projeções:** cenários até 2036, inflação e independência financeira.
 - **Monte Carlo:** milhares de trajetórias com os retornos mensais reais da carteira.
@@ -62,6 +64,9 @@ Para testar no computador: `npx vercel dev` na pasta (precisa do Node.js). Abrir
 | `js/proj.js` | projeções e Monte Carlo |
 | `js/metodos.js` | os 14 métodos e a simulação 2017–2026 |
 | `js/app.js` | telas e gráficos (Chart.js) |
+| `js/ui.js` | tema claro/escuro, tabelas ordenáveis, avisos e ícones |
+| `js/analise.js` | concentração, quedas e diagnóstico automático |
+| `js/relatorio.js` | relatório completo para imprimir em PDF |
 | `api/cotacoes.js` | busca cotações na brapi.dev (token fica na Vercel) |
 | `api/historico.js` | fechamentos diários dos últimos 3 meses (brapi.dev), para o site montar os retornos mensais sozinho |
 | `api/bcb.js` | CDI diário (série 12) e IPCA mensal (série 433) do Banco Central |
