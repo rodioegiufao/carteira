@@ -33,7 +33,9 @@ export function calcular(st, opts = {}) {
   const q = {}, cost = {}, realized = {}, nomes = {}, primeira = {}, ultimaVenda = {};
   const add = (o, k, v) => { o[k] = (o[k] || 0) + v; };
   const cf = [];
-  let compras = 0, vendas = 0, prov = 0, leil = 0, subs = 0, amort = 0;
+  let compras = 0, vendas = 0, prov = 0, leil = 0, subs = 0, amort = 0, custoBonif = 0;
+  const eventos = {}; // desdobros, bonificações e grupamentos: fator k (1 ação antiga = k novas)
+  const bonifs = [];
   const tot = { div: 0, jcp: 0, rend: 0 };
   const provMes = {}; const provAtivo = {}; const provAno = {};
   const avisos = [];
@@ -57,9 +59,19 @@ export function calcular(st, opts = {}) {
       add(q, t, x.q); add(cost, t, v); subs += v; cf.push([x.d, -v]);
     } else if (m === '_Entrada') {
       add(q, t, x.q); add(cost, t, v);
-    } else if (['Bonificação em Ativos', 'Desdobro', 'Cisão'].includes(m)) add(q, t, x.q);
+    } else if (['Bonificação em Ativos', 'Desdobro', 'Cisão'].includes(m)) {
+      const held = q[t] || 0;
+      if (held > 0 && m !== 'Cisão') (eventos[t] = eventos[t] || []).push({ d: x.d, k: (held + x.q) / held });
+      if (m === 'Bonificação em Ativos') {
+        const aj = (st.ajustes || []).find((a) => a.tipo === 'custo_bonificacao' && a.tk === t && a.d === x.d);
+        const cu = aj ? (+aj.v || 0) * x.q : 0;
+        add(cost, t, cu); custoBonif += cu;
+        bonifs.push({ t, d: x.d, q: x.q, custoUnit: aj ? +aj.v : null });
+      }
+      add(q, t, x.q);
+    }
     else if (m === 'Fração em Ativos') add(q, t, -x.q);
-    else if (m === 'Grupamento') q[t] = x.q;
+    else if (m === 'Grupamento') { const held = q[t] || 0; if (held > 0) (eventos[t] = eventos[t] || []).push({ d: x.d, k: x.q / held }); q[t] = x.q; }
     else if (m === 'Leilão de Fração') { add(realized, t, v); leil += v; cf.push([x.d, v]); }
     else if (m === 'Retirada') { add(realized, t, -(cost[t] || 0)); cost[t] = 0; add(q, t, -x.q); }
     else if (PROV.includes(m) || m === 'Amortização') {
@@ -111,9 +123,9 @@ export function calcular(st, opts = {}) {
   const l12tot = soma(Object.values(l12));
   return {
     ref, ativos, encerradas, V0, TIR, fluxos: cf, avisos,
-    recon: { compras, subs, vendas, prov, leil, amort, capital, custoAtual, naoReal, real, ganho: V0 - capital, checagem: V0 - capital - (naoReal + real + prov), ...tot },
+    recon: { compras, subs, vendas, prov, leil, amort, capital, custoAtual, naoReal, real, ganho: V0 - capital, custoBonif, checagem: V0 - capital - (naoReal + real + prov + custoBonif), ...tot },
     provMes, provAno, provAtivo, l12, l12tot, dy: V0 ? l12tot / V0 : 0,
-    inicio: movs.length ? movs[0].d : null, nMovs: movs.length,
+    inicio: movs.length ? movs[0].d : null, nMovs: movs.length, eventos, bonifs, movs,
   };
 }
 

@@ -2,7 +2,8 @@
 
 Site pessoal que lê os extratos de movimentação da B3, busca as cotações do dia e faz as mesmas simulações do relatório:
 
-- **Painel:** patrimônio, ganho, TIR, comparação com o CDI nas mesmas datas, posições e reconciliação.
+- **Painel:** patrimônio, ganho, TIR, comparação com o CDI nas mesmas datas, evolução do patrimônio mês a mês, posições e reconciliação.
+- **Rentabilidade:** rentabilidade por cota (como os fundos medem) contra CDI, Ibovespa, IFIX e IPCA: acumulada, por ano e mês a mês.
 - **Proventos:** por ano, por mês, média de 12 meses e quem pagou.
 - **Onde aportar:** regra do capítulo 16 (Dados, Bazin, Graham, P/L médio e β).
 - **Projeções:** cenários até 2036, inflação e independência financeira.
@@ -40,6 +41,7 @@ A API da Área do Investidor só é liberada para instituições que contratam a
 
 - **Comprou ou recebeu proventos hoje?** Dados › Lançamento manual. Quando o extrato da B3 trouxer o mesmo lançamento, o manual é trocado pelo oficial.
 - **Todo mês:** B3 › Área do Investidor › Extratos › Movimentação › período › Excel. Arraste em Dados. Arquivos repetidos ou com dias em comum não duplicam nada.
+- **Bonificações:** em Dados › Bonificações, informe o custo por ação que a empresa divulgou (entra no preço médio e no IR). FLRY3 (2023) e PSSA3 (2021) já vêm preenchidos no backup.
 - **Planilha atualizada?** Ajuste LPA, VPA, P/L médio, dividendo projetado e preços-teto em Dados › Fundamentos.
 - **Outro aparelho:** Exportar backup aqui, Importar backup lá.
 
@@ -61,12 +63,19 @@ Para testar no computador: `npx vercel dev` na pasta (precisa do Node.js). Abrir
 | `js/metodos.js` | os 14 métodos e a simulação 2017–2026 |
 | `js/app.js` | telas e gráficos (Chart.js) |
 | `api/cotacoes.js` | busca cotações na brapi.dev (token fica na Vercel) |
-| `api/cdi.js` | CDI diário do Banco Central (série 12) |
+| `api/historico.js` | fechamentos diários dos últimos 3 meses (brapi.dev), para o site montar os retornos mensais sozinho |
+| `api/bcb.js` | CDI diário (série 12) e IPCA mensal (série 433) do Banco Central |
+| `js/historico.js` | séries mensais, evolução do patrimônio e rentabilidade por cota |
 | `data/mensal.json` | retornos mensais por ativo até nov/2026 (Mais Retorno) |
 | `data/historico.json` | LPA, VPA, ROE, proventos e retornos anuais (Dados de Mercado) para os métodos |
 
+## Como as séries se atualizam
+
+- `data/mensal.json` traz os retornos mensais até nov/2026. A partir daí, o site monta cada mês com os fechamentos diários que ele busca (últimos 3 meses pela brapi) e guarda no navegador, somando os proventos do extrato.
+- Ibovespa: cotação do índice (^BVSP) ou do BOVA11. IFIX: XFIX11 (ETF que replica o IFIX).
+- Se a brapi não liberar o histórico de 3 meses no seu plano, o site usa as cotações de cada dia em que você abriu. Basta abrir o site perto do fim de cada mês. O Painel avisa quando alguma série está atrasada.
+
 ## Limitações desta versão
 
-- A série mensal usada no risco e no Monte Carlo vai até nov/2026. O site guarda as cotações de cada dia que você abre; a próxima versão pode usá-las para estender a série.
 - Ações novas sem histórico em `data/historico.json` ficam fora da aba Métodos (aparece um aviso).
 - Tesouro, CDB e outros produtos que não são ações, FIIs ou ETFs são ignorados na importação.

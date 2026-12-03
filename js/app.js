@@ -5,11 +5,12 @@ import { lerArquivoB3 } from './importB3.js';
 import { risco, ondeAportar } from './onde.js';
 import { projetar, mesesAteMeta, monteCarlo } from './proj.js';
 import { METODOS, REGRAS, prepararHistorico, simularTodos, escolhasHoje, dividir } from './metodos.js';
+import { montarSeries, evolucao, indiceBench, cdiMensal } from './historico.js';
 
 let ST = carregar();
 let C = null;          // resultado do motor
 let RISCO = null;
-let MENSAL = null, HIST = null, CDI = null;
+let MENSAL = null, HIST = null, CDI = null, IPCA = null, SER = null, EVO = null, HP = null;
 let aba = location.hash.slice(1) || 'painel';
 const $ = (s) => document.querySelector(s);
 const main = $('#conteudo');
@@ -30,29 +31,43 @@ const tip$ = { tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${brl(
 
 async function carregarDados() {
   const [m, h] = await Promise.all([fetch('data/mensal.json').then((r) => r.json()), fetch('data/historico.json').then((r) => r.json())]);
-  MENSAL = m.series; HIST = h;
+  MENSAL = m; HIST = h;
 }
 
 function recalcular() {
   C = calcular(ST);
-  RISCO = C.ativos.length && MENSAL ? risco(C.ativos, MENSAL) : null;
+  HP = historicoPx();
+  SER = MENSAL ? montarSeries(MENSAL, HP, C, C.ref) : null;
+  RISCO = C.ativos.length && SER ? risco(C.ativos, SER.series, SER.ultimoCompleto) : null;
+  try { EVO = C.ativos.length && SER ? evolucao(C, SER, HP, C.ref) : null; } catch (e) { console.error(e); EVO = null; }
   const datas = Object.values(ST.precos || {}).map((p) => p.data).filter(Boolean).sort();
   $('#refdata').textContent = datas.length ? `cotações de ${dataBR(datas[datas.length - 1])}` : '';
 }
 
+// histórico diário de preços: o que o site guardou + fechamentos de 30/11/2026 que vêm com o site
+function historicoPx() {
+  const h = {};
+  for (const [d, o] of Object.entries(MENSAL?.fechamentos || {})) for (const [t, p] of Object.entries(o)) (h[t] = h[t] || {})[d] = p;
+  for (const [t, o] of Object.entries(ST.histPx || {})) h[t] = { ...(h[t] || {}), ...o };
+  return h;
+}
+async function bcb(serie, inicio) {
+  const chave = `carteira-b3:bcb${serie}`;
+  const cache = JSON.parse(localStorage.getItem(chave) || 'null');
+  if (cache && cache.em === hojeISO() && cache.inicio <= inicio) return cache;
+  const r = await fetch(`/api/bcb?serie=${serie}&inicio=${inicio}`);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  const o = { em: hojeISO(), inicio, dados: j.dados, fonte: j.fonte };
+  localStorage.setItem(chave, JSON.stringify(o));
+  return o;
+}
 async function carregarCDI() {
   if (!C?.inicio) return;
-  const cache = JSON.parse(localStorage.getItem('carteira-b3:cdi') || 'null');
-  if (cache && cache.em === hojeISO() && cache.inicio <= C.inicio) { CDI = cache; return; }
-  try {
-    const r = await fetch(`/api/cdi?inicio=${C.inicio}`);
-    if (!r.ok) throw new Error();
-    const j = await r.json();
-    CDI = { em: hojeISO(), inicio: C.inicio, taxas: j.taxas, fonte: j.fonte };
-    localStorage.setItem('carteira-b3:cdi', JSON.stringify(CDI));
-  } catch {
-    CDI = { taxas: taxasDeMensal(MENSAL.CDI, C.inicio, C.ref), fonte: 'série mensal salva (até nov/2026)' };
-  }
+  try { const o = await bcb(12, C.inicio); CDI = { taxas: o.dados, fonte: o.fonte }; }
+  catch { CDI = { taxas: taxasDeMensal(MENSAL.series.CDI, C.inicio, C.ref), fonte: 'série mensal salva no site (até nov/2026)' }; }
+  try { const o = await bcb(433, C.inicio.slice(0, 8) + '01'); IPCA = { mensal: Object.fromEntries(o.dados.map(([d, v]) => [d.slice(0, 7), v])), fonte: o.fonte }; }
+  catch { IPCA = null; }
 }
 
 function mudarAba(a) {
@@ -72,7 +87,7 @@ function render() {
   Object.values(charts).forEach((c) => c.destroy());
   for (const k in charts) delete charts[k];
   if (aba !== 'dados' && !C?.ativos.length) { main.innerHTML = vazio(); return; }
-  ({ painel, proventos, onde, proj, mc, metodos, dados }[aba] || painel)();
+  ({ painel, rentab, proventos, onde, proj, mc, metodos, dados }[aba] || painel)();
 }
 
 // ---------------------------------------------------------------- PAINEL
@@ -106,11 +121,15 @@ function painel() {
         <tr><td>Valorização não realizada</td><td>${brl(r.naoReal, 2)}</td></tr>
         <tr><td>Resultado realizado (vendas)</td><td>${brl(r.real, 2)}</td></tr>
         <tr><td>Proventos</td><td>${brl(r.prov, 2)}</td></tr>
+        ${r.custoBonif ? `<tr><td>Custo atribuído de bonificações</td><td>${brl(r.custoBonif, 2)}</td></tr>` : ''}
         <tr class="total"><td>Ganho = patrimônio − capital</td><td>${brl(r.ganho, 2)}</td></tr>
       </table>
       ${bench ? `<div class="nota">Se cada aporte tivesse ido para o CDI nas mesmas datas, hoje seriam ${brl(bench.final)} (${pct(bench.tir, 2)} a.a.). Fonte: ${esc(CDI.fonte)}.</div>` : ''}
     </div>
   </div>
+  ${EVO ? `<div class="card"><h2>Evolução do patrimônio</h2><div class="graf alto"><canvas id="gEvo"></canvas></div>
+    <div class="nota">Patrimônio no fim de cada mês (o último ponto é hoje) contra o dinheiro líquido que você colocou (compras − vendas, acumulado). A distância entre as linhas é o ganho de preço; os proventos recebidos (${brl(EVO.proventos.at(-1))}) já saíram da carteira e estão na linha pontilhada. Detalhes na aba Rentabilidade.</div></div>` : ''}
+  ${frescor()}
   <div class="card"><h2>Posições</h2><div class="tabela" style="max-height:none"><table>
     <tr><th>Ativo</th><th class="esq">Setor</th><th>Qtd.</th><th>Preço médio</th><th>Cotação</th><th>Dia</th><th>Valor</th><th>Peso</th><th>Valorização</th><th>Proventos</th><th>Resultado</th><th>Yield 12m</th></tr>
     ${C.ativos.slice().sort((a, b) => b.valor - a.valor).map((a) => `<tr>
@@ -125,6 +144,11 @@ function painel() {
   <div class="nota">Resultado = valorização + proventos + lucro de vendas parciais. Cotações: ${esc(fontePrecos())}.</div></div>
   ${C.encerradas.length ? `<div class="card"><h2>Posições encerradas</h2><div class="tabela"><table><tr><th>Ativo</th><th>Saída</th><th>Resultado da venda</th><th>Proventos recebidos</th></tr>
     ${C.encerradas.map((e) => `<tr><td>${e.t}</td><td>${dataBR(e.saida)}</td><td class="${e.realizado >= 0 ? 'pos' : 'neg'}">${brl(e.realizado, 2)}</td><td>${brl(e.proventos, 2)}</td></tr>`).join('')}</table></div></div>` : ''}`;
+  if (EVO) grafico('gEvo', { type: 'line', data: { labels: EVO.meses.map(mesBR), datasets: [
+    { label: 'Patrimônio', data: EVO.V, borderColor: COR.azul, backgroundColor: 'rgba(27,42,74,.08)', fill: true, pointRadius: 0, tension: .2 },
+    { label: 'Dinheiro colocado (compras − vendas)', data: EVO.aplicado, borderColor: COR.dourado, pointRadius: 0, stepped: true },
+    { label: 'Dinheiro colocado − proventos recebidos', data: EVO.aplicado.map((a, i) => a - EVO.proventos[i]), borderColor: COR.cinza, borderDash: [4, 4], pointRadius: 0, stepped: true }] },
+    options: { interaction: { mode: 'index', intersect: false }, scales: { y: eixoR$ }, plugins: tip$ } });
   const ss = Object.entries(setores).sort((a, b) => b[1] - a[1]);
   grafico('gSetor', { type: 'doughnut', data: { labels: ss.map((s) => s[0]), datasets: [{ data: ss.map((s) => s[1]), backgroundColor: PALETA }] },
     options: { plugins: { legend: { position: 'right' }, tooltip: { callbacks: { label: (c) => `${c.label}: ${brl(c.parsed)} (${pct(c.parsed / C.V0)})` } } } } });
@@ -133,6 +157,74 @@ const kpi = (rot, val, det, sinal) => `<div class="card kpi"><div class="rot">${
 function fontePrecos() {
   const f = {}; for (const p of Object.values(ST.precos || {})) { const k = `${p.fonte || '?'} (${dataBR(p.data)})`; f[k] = (f[k] || 0) + 1; }
   return Object.keys(f).join('; ') || 'nenhuma';
+}
+
+function frescor() {
+  if (!SER || !C.ativos.length) return '';
+  const pesos = C.ativos.filter((a) => SER.ate[a.t]);
+  const atras = pesos.filter((a) => (SER.ate[a.t] || '') < SER.ultimoCompleto);
+  const pAtras = soma(atras.map((a) => a.peso));
+  const semSerie = C.ativos.filter((a) => !SER.series[a.t] || !Object.keys(SER.series[a.t]).length).map((a) => a.t);
+  const ate = pesos.length ? pesos.map((a) => SER.ate[a.t]).sort()[0] : null;
+  if (pAtras < 0.05 && !semSerie.length) return `<div class="nota" style="margin:-4px 0 12px">Séries mensais completas até ${mesBR(SER.ultimoCompleto)}.</div>`;
+  return `<div class="aviso">Séries mensais: ${atras.length ? `${atras.map((a) => `${a.t} (até ${mesBR(SER.ate[a.t])})`).join(', ')} estão atrasadas (${pct(pAtras, 0)} da carteira). ` : ''}${semSerie.length ? `Sem série: ${semSerie.join(', ')} (usam os preços das negociações). ` : ''}
+    Risco, β e Monte Carlo usam os meses completos disponíveis. Para completar, abra o site perto do fim de cada mês ou clique em Dados › Atualizar cotações (busca os últimos 3 meses).</div>`;
+}
+
+// ---------------------------------------------------------------- RENTABILIDADE
+function rentab() {
+  if (!EVO) { main.innerHTML = '<div class="aviso">Sem dados para calcular a rentabilidade.</div>'; return; }
+  const M = EVO.meses, n = M.length;
+  const ini = C.inicio, diasIni = Number(ini.slice(8, 10));
+  const fracIni = (k) => { const [y, m] = k.split('-').map(Number); const nd = new Date(Date.UTC(y, m, 0)).getUTCDate(); return (nd - diasIni + 1) / nd; };
+  const ajusta = (serie) => { if (!serie) return null; const o = { ...serie }; if (o[M[0]] != null) o[M[0]] = Math.pow(1 + o[M[0]], fracIni(M[0])) - 1; return o; };
+  // mês corrente (parcial) de Ibovespa e IFIX pelas cotações guardadas
+  const parcial = (tk) => {
+    const h = HP[tk]; if (!h) return {};
+    const ds = Object.keys(h).sort(); const ant = ds.filter((d) => d.slice(0, 7) < M[n - 1]).pop(); const ult = ds.filter((d) => d.slice(0, 7) === M[n - 1]).pop();
+    return ant && ult ? { [M[n - 1]]: h[ult] / h[ant] - 1 } : {};
+  };
+  const cdiM = CDI?.taxas ? cdiMensal(CDI.taxas.filter(([d]) => d >= ini)) : MENSAL.series.CDI;
+  const B = {
+    'Sua carteira': EVO.idx,
+    CDI: indiceBench(M, CDI?.taxas ? cdiM : ajusta(cdiM)),
+    Ibovespa: indiceBench(M, ajusta(SER.series.IBOV), { ...parcial('^BVSP'), ...(HP['^BVSP'] ? {} : parcial('BOVA11')) }),
+    IFIX: indiceBench(M, ajusta(SER.series.IFIX), parcial('XFIX11')),
+    IPCA: IPCA ? indiceBench(M, ajusta(IPCA.mensal)) : null,
+  };
+  const ultimo = (a) => { if (!a) return null; for (let i = a.length - 1; i >= 0; i--) if (a[i] != null) return [a[i], i]; return null; };
+  const anos = [...new Set(M.map((k) => k.slice(0, 4)))];
+  const retAno = (idx, y) => {
+    if (!idx) return null;
+    const is = M.map((k, i) => [k, i]).filter(([k]) => k.slice(0, 4) === y).map(([, i]) => i);
+    const fi = is.filter((i) => idx[i] != null).pop(); const f = fi != null ? idx[fi] : null, a0 = is[0] > 0 ? idx[is[0] - 1] : 1;
+    return f != null && a0 != null ? f / a0 - 1 : null;
+  };
+  const nMeses = n - 1 + fracIni(M[0]) + (EVO.diasUltimo / 30.4) - 1;
+  const anual = (v) => v != null ? Math.pow(v, 12 / nMeses) - 1 : null;
+  const tw = EVO.idx[n - 1];
+  const cores = { 'Sua carteira': COR.azul, CDI: COR.dourado, Ibovespa: COR.vermelho, IFIX: COR.azul3, IPCA: COR.cinza };
+  main.innerHTML = `<h1>Rentabilidade</h1>
+  <p class="lead">Rentabilidade por cota: mede só a qualidade das escolhas, sem o efeito de quando e quanto você aportou (é como os fundos medem). A TIR do Painel (${pct(C.TIR, 2)} a.a.) mede o seu resultado em reais, já com o efeito dos aportes.</p>
+  <div class="grid g4">
+    ${kpi('Acumulado', pct(tw - 1, 1), `${pct(anual(tw), 1)} ao ano desde ${dataBR(ini)}`)}
+    ${['CDI', 'Ibovespa', 'IPCA'].map((b) => { const u = ultimo(B[b]); return u ? kpi(`vs ${b}`, pct(EVO.idx[u[1]] / u[0] - 1, 1, true), `${b}: ${pct(u[0] - 1, 1)} até ${mesBR(M[u[1]])}`, EVO.idx[u[1]] - u[0]) : kpi(`vs ${b}`, '—', 'sem dados'); }).join('')}
+  </div>
+  <div class="card"><h2>Rentabilidade acumulada (base 100)</h2><div class="graf alto"><canvas id="gRent"></canvas></div></div>
+  <div class="grid g2">
+  <div class="card"><h2>Por ano</h2><div class="tabela"><table><tr><th>Ano</th>${Object.keys(B).filter((b) => B[b]).map((b) => `<th>${b}</th>`).join('')}<th>Carteira − CDI</th></tr>
+    ${anos.map((y) => { const c = retAno(B['Sua carteira'], y), d = retAno(B.CDI, y); return `<tr><td>${y}${y === anos[0] ? '*' : y === anos.at(-1) ? '**' : ''}</td>${Object.keys(B).filter((b) => B[b]).map((b) => { const v = retAno(B[b], y); return `<td class="${b === 'Sua carteira' ? (v >= 0 ? 'pos' : 'neg') : ''}">${pct(v, 1)}</td>`; }).join('')}<td class="${c - d >= 0 ? 'pos' : 'neg'}">${c != null && d != null ? pct(c - d, 1, true) : '—'}</td></tr>`; }).join('')}
+  </table></div><div class="nota">* desde ${dataBR(ini)}. ** até ${dataBR(C.ref)}. Ibovespa e IFIX: retorno total (com proventos); quando a série salva acaba, o site usa as cotações do Ibovespa e do XFIX11 (ETF do IFIX) guardadas.</div></div>
+  <div class="card"><h2>Patrimônio, aportes e proventos por ano</h2><div class="tabela"><table><tr><th>Ano</th><th>Patrimônio no fim</th><th>Dinheiro colocado</th><th>Proventos</th><th>Ganho no ano</th></tr>
+    ${anos.map((y) => { const is = M.map((k, i) => [k, i]).filter(([k]) => k.slice(0, 4) === y).map(([, i]) => i); const f = is.at(-1), a0 = is[0] - 1; const V0 = a0 >= 0 ? EVO.V[a0] : 0; const Fy = soma(is.map((i) => EVO.F[i])), Iy = soma(is.map((i) => EVO.I[i]));
+      return `<tr><td>${y}</td><td>${brl(EVO.V[f])}</td><td>${brl(Fy)}</td><td>${brl(Iy)}</td><td class="${EVO.V[f] - V0 - Fy + Iy >= 0 ? 'pos' : 'neg'}">${brl(EVO.V[f] - V0 - Fy + Iy)}</td></tr>`; }).join('')}
+  </table></div><div class="nota">Ganho no ano = patrimônio final − inicial − dinheiro colocado + proventos recebidos.</div></div></div>
+  <div class="card"><h2>Mês a mês (sua carteira)</h2><div class="tabela"><table><tr><th>Ano</th>${['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'].map((m) => `<th>${m}</th>`).join('')}<th>Ano</th><th>CDI</th></tr>
+    ${anos.map((y) => `<tr><td>${y}</td>${Array.from({ length: 12 }, (_, i) => { const k = `${y}-${String(i + 1).padStart(2, '0')}`; const j = M.indexOf(k); if (j < 0) return '<td></td>'; const v = EVO.r[j]; return `<td style="background:${v >= 0 ? `rgba(31,138,76,${Math.min(Math.abs(v) * 6, .55)})` : `rgba(192,57,43,${Math.min(Math.abs(v) * 6, .55)})`}">${pct(v, 1)}</td>`; }).join('')}<td><b>${pct(retAno(EVO.idx, y), 1)}</b></td><td>${pct(retAno(B.CDI, y), 1)}</td></tr>`).join('')}
+  </table></div>
+  <div class="nota">Método: Dietz modificado (aportes e vendas no meio do mês), com o patrimônio de cada fim de mês reconstruído pelas quantidades do extrato × preço do fim do mês. Preços: retornos mensais com proventos (série salva + cotações que o site guarda); ativos sem série usam os preços das suas negociações, interpolados (${Object.entries(EVO.fontePx).filter(([, v]) => v.startsWith('negoc')).map(([t]) => t).join(', ') || 'nenhum'}). Fontes: ${esc(MENSAL.fonte.replace(/\.$/, ''))}; ${esc(CDI?.fonte || '')}${IPCA ? '; ' + esc(IPCA.fonte) : ''}.</div></div>`;
+  grafico('gRent', { type: 'line', data: { labels: M.map(mesBR), datasets: Object.entries(B).filter(([, v]) => v).map(([k, v]) => ({ label: k, data: v.map((x) => x != null ? x * 100 : null), borderColor: cores[k], borderWidth: k === 'Sua carteira' ? 2.5 : 1.5, pointRadius: 0, tension: .15, spanGaps: false })) },
+    options: { interaction: { mode: 'index', intersect: false }, plugins: { tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${num(c.parsed.y, 1)} (${pct(c.parsed.y / 100 - 1, 1, true)})` } } } } });
 }
 
 // ---------------------------------------------------------------- PROVENTOS
@@ -185,7 +277,7 @@ function onde() {
     ${O.rows.map((r) => `<tr><td><b>${r.t}</b></td><td>${brl(r.px, 2)}</td>${[r.md, r.mz].map(cp).join('')}<td>${brl(r.graham, 2)}</td>${cp(r.mg)}
       <td>${num(r.pl, 1)}</td><td>${num(r.plm, 1)}</td>${cp(r.dpl)}<td>${r.pos}/4</td>${cp(r.val)}<td>${num(r.beta, 2)}</td>
       <td><span class="tag ${r.elig ? 'sim' : 'nao'}">${r.elig ? 'sim' : 'não'}</span></td><td>${r.peso ? pct(r.peso, 0) : '—'}</td><td>${O.alloc[r.t] || '—'}</td></tr>`).join('')}
-  </table></div><div class="nota">β calculado com os retornos mensais de abr/2021 a nov/2026 e os pesos de hoje (${RISCO ? pct(RISCO.cobertura, 1) + ' do patrimônio com série' : 'sem série'}). Ativos sem série usam β = 1. Os tetos, LPA, VPA e P/L médio vêm da aba Fundamentos.</div></div>`;
+  </table></div><div class="nota">β calculado com os retornos mensais de abr/2021 a ${SER ? mesBR(SER.ultimoCompleto) : '—'} e os pesos de hoje (${RISCO ? pct(RISCO.cobertura, 1) + ' do patrimônio com série' : 'sem série'}). Ativos sem série usam β = 1. Os tetos, LPA, VPA e P/L médio vêm da aba Fundamentos.</div></div>`;
   $('#bOnde').onclick = () => { ST.config.aporte_onde = +$('#vOnde').value || 0; salvar(ST); onde(); };
 }
 const cp = (v) => `<td class="${v > 0 ? 'pos' : v < 0 ? 'neg' : ''}">${v == null ? '—' : pct(v, 0, true)}</td>`;
@@ -250,7 +342,7 @@ function mc() {
   const cfg = ST.config;
   const p = { aporte: cfg.aporte ?? 2000, ret: cfg.mc_ret ?? +(C.TIR * 100).toFixed(1), dy: cfg.dy ?? +(C.dy * 100).toFixed(1), anos: cfg.anos ?? 10, N: cfg.mc_n ?? 10000, infl: (cfg.inflacao ?? 0.045) * 100 };
   main.innerHTML = `<h1>Monte Carlo</h1>
-  <p class="lead">Milhares de futuros possíveis: o simulador sorteia blocos de 6 meses dos retornos mensais reais da sua carteira (pesos de hoje, abr/2021 a nov/2026), ajustados para que o retorno médio seja o escolhido. Mostra a faixa provável, não uma previsão.</p>
+  <p class="lead">Milhares de futuros possíveis: o simulador sorteia blocos de 6 meses dos retornos mensais reais da sua carteira (pesos de hoje, abr/2021 até o último mês completo), ajustados para que o retorno médio seja o escolhido. Mostra a faixa provável, não uma previsão.</p>
   <div class="card controles">
     <label>Aporte mensal (R$)<input id="mA" type="number" step="100" value="${p.aporte}"></label>
     <label>Retorno médio a.a. (%)<input id="mR" type="number" step="0.1" value="${p.ret}"></label>
@@ -338,7 +430,7 @@ function metodos() {
     ${[...excl].filter((t) => comHist.includes(t)).map((t) => `<tr class="cinza"><td>${t}</td><td>${brl(px[t], 2)}</td>${ordMet.map(() => '<td>fora</td>').join('')}<td>fora</td></tr>`).join('')}
     <tr class="total"><td>Sobra</td><td></td>${ordMet.map((m) => `<td>${brl(alloc[m].left)}</td>`).join('')}<td>${brl(consLeft)}</td></tr>
     <tr><td>TIR 2017–26</td><td></td>${ordMet.map((m) => `<td>${pct(res[m].tir, 1)}</td>`).join('')}<td></td></tr>
-  </table></div><div class="nota">Métodos em ordem do resultado da simulação. Consenso: divide o valor em proporção ao número de métodos que escolhem cada ação. Dados de 2025 (último ano fechado), cotação de hoje e alta de 2026 até novembro para os métodos de tendência.</div></div>
+  </table></div><div class="nota">Métodos em ordem do resultado da simulação. Consenso: divide o valor em proporção ao número de métodos que escolhem cada ação. Dados de 2025 (último ano fechado), cotação de hoje e alta de 2026 até novembro para os métodos de tendência. O histórico anual (data/historico.json) precisa ser atualizado uma vez por ano, depois dos balanços de dezembro.</div></div>
   <div class="card"><h2>Regras</h2><table>${METODOS.map((m) => `<tr><td>${m}</td><td class="esq" style="white-space:normal">${REGRAS[m]}</td></tr>`).join('')}</table>
   <div class="nota">Fontes do histórico: ${esc(HIST.fonte)}. Resultados passados não garantem os futuros.</div></div>`;
   const top = ordem;
@@ -398,12 +490,16 @@ function dados() {
     <div class="card"><h2>Ajustes</h2><p class="nota" style="margin-top:0">Eventos que o extrato da B3 não traz com valor (subscrições pagas, cotas recebidas em cisão) ou lançamentos a ignorar.</p>
       <table>${ST.ajustes.map((a, i) => `<tr><td class="esq" style="white-space:normal">${esc(a.tipo)} · ${a.tk} · ${dataBR(a.d)}${a.q ? ` · ${a.q} un.` : ''}${a.v ? ` · ${brl(a.v, 2)}` : ''}<br><span class="nota">${esc(a.obs || '')}</span></td><td><button class="btn sec" data-aj="${i}">remover</button></td></tr>`).join('')}</table>
       <div class="controles" style="margin-top:10px">
-        <label>Tipo<select id="aT"><option value="subscricao">subscrição paga</option><option value="entrada">entrada sem custo</option><option value="ignorar">ignorar lançamento</option></select></label>
+        <label>Tipo<select id="aT"><option value="subscricao">subscrição paga</option><option value="entrada">entrada sem custo</option><option value="ignorar">ignorar lançamento</option><option value="custo_bonificacao">custo de bonificação (R$/ação)</option></select></label>
         <label>Data<input id="aD" type="date"></label><label>Ticker<input id="aK" style="width:80px"></label>
         <label>Qtd.<input id="aQ" type="number" style="width:80px"></label><label>Valor (R$)<input id="aV" type="number" step="0.01" style="width:90px"></label>
         <label>Movimentação (p/ ignorar)<input id="aM" placeholder="Cisão" style="width:110px"></label>
         <button class="btn" id="bAj">Adicionar</button></div></div>
   </div>
+  ${C?.bonifs?.length ? `<div class="card"><h2>Bonificações</h2><p class="nota" style="margin-top:0">A empresa informa um custo por ação bonificada, que entra no preço médio e no imposto de renda. O extrato da B3 não traz esse valor.</p>
+    <table id="tBon"><tr><th>Ativo</th><th>Data</th><th>Ações recebidas</th><th>Custo atribuído por ação (R$)</th><th>Custo total</th></tr>
+    ${C.bonifs.map((b) => `<tr data-t="${b.t}" data-d="${b.d}"><td>${b.t}</td><td>${dataBR(b.d)}</td><td>${num(b.q, b.q % 1 ? 2 : 0)}</td><td><input type="number" step="0.0001" value="${b.custoUnit ?? ''}" placeholder="informe"></td><td>${b.custoUnit != null ? brl(b.custoUnit * b.q, 2) : '—'}</td></tr>`).join('')}</table>
+    <button class="btn" id="bBon" style="margin-top:10px">Salvar custos</button></div>` : ''}
   <div class="card"><h2>Últimas movimentações</h2><div class="tabela" style="max-height:420px"><table><tr><th>Data</th><th class="esq">Movimentação</th><th>Ativo</th><th>Qtd.</th><th>Valor</th><th class="esq">Origem</th></tr>
     ${ult.map(([x]) => `<tr><td>${dataBR(x.d)}</td><td class="esq">${x.io === 'Debito' ? '↓ ' : ''}${esc(x.mov)}</td><td>${x.tk}</td><td>${num(x.q, x.q % 1 ? 2 : 0)}</td><td>${brl(x.v, 2)}</td><td class="esq">${x.origem === 'manual' ? 'manual' : 'B3'}</td></tr>`).join('')}
   </table></div></div>`;
@@ -463,6 +559,14 @@ function dados() {
     }
     salvar(ST); recalcular(); msg('Fundamentos salvos.'); dadosRefresh();
   };
+  if ($('#bBon')) $('#bBon').onclick = () => {
+    for (const tr of document.querySelectorAll('#tBon tr[data-t]')) {
+      const t = tr.dataset.t, d = tr.dataset.d, v = tr.querySelector('input').value;
+      ST.ajustes = ST.ajustes.filter((a) => !(a.tipo === 'custo_bonificacao' && a.tk === t && a.d === d));
+      if (v !== '') ST.ajustes.push({ tipo: 'custo_bonificacao', tk: t, d, v: +v, obs: 'Custo atribuído por ação bonificada' });
+    }
+    salvar(ST); recalcular(); msg('Custos de bonificação salvos.'); dadosRefresh();
+  };
   $('#bPx').onclick = () => {
     for (const tr of document.querySelectorAll('#tPx tr[data-t]')) {
       const t = tr.dataset.t, v = +tr.querySelector('input').value;
@@ -473,26 +577,42 @@ function dados() {
 }
 function dadosRefresh() { const m = $('#msg')?.innerHTML; dados(); if (m) $('#msg').innerHTML = m; }
 
+const INDICES = ['^BVSP', 'BOVA11', 'XFIX11'];
 async function atualizarCotacoes() {
   const ts = C.ativos.map((a) => a.t);
+  const hoje = hojeISO();
+  ST.histPx = ST.histPx || {};
+  // migração da versão anterior (cotações guardadas por dia)
+  if (ST.historicoPrecos) { for (const [d, o] of Object.entries(ST.historicoPrecos)) for (const [t, p] of Object.entries(o)) (ST.histPx[t] = ST.histPx[t] || {})[d] = p; delete ST.historicoPrecos; }
+  let html = '', ok = true;
   try {
-    const r = await fetch('/api/cotacoes?t=' + ts.join(','));
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.erro || 'HTTP ' + r.status);
-    const ok = [], falha = [];
-    const hoje = hojeISO();
+    const [rc, rh] = await Promise.all([fetch('/api/cotacoes?t=' + [...ts, '^BVSP', 'XFIX11'].join(',')), fetch('/api/historico?t=' + [...ts, ...INDICES].join(','))]);
+    const j = await rc.json();
+    if (!rc.ok) throw new Error(j.erro || 'HTTP ' + rc.status);
+    const okT = [], falha = [];
     for (const [t, q] of Object.entries(j.cotacoes)) {
-      if (q.px != null) { ST.precos[t] = { px: q.px, variacao: q.variacao, data: q.hora ? q.hora.slice(0, 10) : hoje, fonte: 'brapi.dev' }; ok.push(t); }
-      else falha.push(`${t} (${q.erro})`);
+      if (q.px == null) { if (!INDICES.includes(t)) falha.push(`${t} (${q.erro})`); continue; }
+      const d = q.hora ? q.hora.slice(0, 10) : hoje;
+      (ST.histPx[t] = ST.histPx[t] || {})[d] = q.px;
+      if (INDICES.includes(t)) continue;
+      ST.precos[t] = { px: q.px, variacao: q.variacao, data: d, fonte: 'brapi.dev' }; okT.push(t);
     }
-    ST.historicoPrecos = ST.historicoPrecos || {};
-    ST.historicoPrecos[hoje] = Object.fromEntries(ok.map((t) => [t, ST.precos[t].px]));
-    const dts = Object.keys(ST.historicoPrecos).sort(); while (dts.length > 800) delete ST.historicoPrecos[dts.shift()];
-    salvar(ST); recalcular();
-    return { ok: !falha.length, html: `${ok.length} cotações atualizadas.${falha.length ? `<br>Sem cotação: ${esc(falha.join(', '))}. Corrija em Cotações manuais.` : ''}` };
+    html = `${okT.length} cotações atualizadas.${falha.length ? `<br>Sem cotação: ${esc(falha.join(', '))}. Corrija em Cotações manuais.` : ''}`;
+    ok = !falha.length;
+    try {
+      const h = await rh.json();
+      if (!rh.ok) throw new Error(h.erro || 'HTTP ' + rh.status);
+      let nh = 0; const fh = [];
+      for (const [t, o] of Object.entries(h.historico)) { if (o.px) { ST.histPx[t] = { ...(ST.histPx[t] || {}), ...o.px }; nh++; } else fh.push(t); }
+      html += `<br>Histórico de 3 meses: ${nh} ativos${fh.length ? ` (sem histórico: ${esc(fh.join(', '))})` : ''}.`;
+    } catch (e) { html += `<br>Histórico de 3 meses indisponível (${esc(e.message)}); as séries mensais seguem pelas cotações diárias guardadas.`; }
   } catch (e) {
     return { ok: false, html: `Não consegui buscar as cotações: ${esc(e.message)}. Se você abriu o site direto do computador (sem a Vercel), a busca não funciona; use as Cotações manuais.` };
   }
+  // guarda no máximo ~3 anos de preços diários por ativo
+  for (const t of Object.keys(ST.histPx)) { const ds = Object.keys(ST.histPx[t]).sort(); for (const d of ds.slice(0, Math.max(0, ds.length - 800))) delete ST.histPx[t][d]; }
+  salvar(ST); recalcular();
+  return { ok, html };
 }
 
 // ---------------------------------------------------------------- início

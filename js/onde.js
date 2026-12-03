@@ -2,9 +2,9 @@
 import { media, soma } from './lib.js';
 
 // Retornos mensais da carteira com os pesos de hoje, e β de cada ativo em relação à carteira.
-export function risco(ativos, mensal, ate = '2026-11') {
+export function risco(ativos, mensal, ate) {
   const comSerie = ativos.filter((a) => mensal[a.t] && Object.keys(mensal[a.t]).length >= 12);
-  const meses = Object.keys(mensal.CDI || mensal.IBOV || {}).filter((k) => k >= '2021-04' && k <= ate).sort();
+  const meses = [...new Set(comSerie.flatMap((a) => Object.keys(mensal[a.t])))].filter((k) => k >= '2021-04' && k <= ate).sort();
   const T = comSerie.map((a) => a.t);
   const ret = T.map((t) => meses.map((k) => mensal[t][k] ?? null));
   const n = T.length;
